@@ -1,0 +1,54 @@
+#!/bin/bash
+# Private single-node reference only; data survives VM replacement on the attached PD.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y docker.io
+systemctl enable --now docker
+device=/dev/disk/by-id/google-kafka-data
+for attempt in $(seq 1 60); do
+  test -b "$device" && break
+  sleep 2
+done
+test -b "$device"
+if ! blkid "$device" >/dev/null 2>&1; then mkfs.ext4 -F "$device"; fi
+mkdir -p /var/lib/payflow-kafka
+mountpoint -q /var/lib/payflow-kafka || mount "$device" /var/lib/payflow-kafka
+uuid=$(blkid -s UUID -o value "$device")
+grep -q "UUID=$uuid " /etc/fstab || printf 'UUID=%s /var/lib/payflow-kafka ext4 defaults 0 2\n' "$uuid" >> /etc/fstab
+mkdir -p /etc/systemd/system/docker.service.d
+printf '[Unit]\nRequiresMountsFor=/var/lib/payflow-kafka\n' > /etc/systemd/system/docker.service.d/payflow-disk.conf
+systemctl daemon-reload
+mkdir -p /var/lib/payflow-kafka/logs
+chown -R 1000:1000 /var/lib/payflow-kafka/logs
+docker pull apache/kafka:3.9.1
+docker rm -f payflow-kafka 2>/dev/null || true
+docker run -d --name payflow-kafka --restart unless-stopped \
+  -p ${kafka_ip}:9092:9092 \
+  -v /var/lib/payflow-kafka/logs:/var/lib/kafka/data \
+  -e CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk \
+  -e KAFKA_NODE_ID=1 \
+  -e KAFKA_PROCESS_ROLES=broker,controller \
+  -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+  -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://${kafka_ip}:9092 \
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+  -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+  -e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT \
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+  -e KAFKA_NUM_PARTITIONS=3 \
+  -e KAFKA_AUTO_CREATE_TOPICS_ENABLE=false \
+  -e KAFKA_LOG_DIRS=/var/lib/kafka/data \
+  apache/kafka:3.9.1
+for attempt in $(seq 1 90); do
+  if docker exec payflow-kafka /opt/kafka/bin/kafka-topics.sh \
+      --bootstrap-server localhost:9092 --create --if-not-exists \
+      --topic payflow.transfer.completed --partitions 3 --replication-factor 1; then
+    exit 0
+  fi
+  sleep 5
+done
+echo "Kafka did not become ready; inspect the VM startup log." >&2
+exit 1

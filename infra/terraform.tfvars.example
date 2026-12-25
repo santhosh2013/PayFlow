@@ -1,0 +1,19 @@
+project_id = "YOUR-PERSONAL-PROJECT-ID"
+region     = "us-central1"
+zone       = "us-central1-a"
+images = {
+  gateway-service        = "YOUR-REGISTRY/gateway-service:YOUR-TAG"
+  auth-service           = "YOUR-REGISTRY/auth-service:YOUR-TAG"
+  account-service        = "YOUR-REGISTRY/account-service:YOUR-TAG"
+  transfer-service       = "YOUR-REGISTRY/transfer-service:YOUR-TAG"
+  ledger-service         = "YOUR-REGISTRY/ledger-service:YOUR-TAG"
+  notification-service   = "YOUR-REGISTRY/notification-service:YOUR-TAG"
+  reconciliation-service = "YOUR-REGISTRY/reconciliation-service:YOUR-TAG"
+  frontend               = "YOUR-REGISTRY/frontend:YOUR-TAG"
+}
+# Existing secrets in YOUR project; these are identifiers, never secret values.
+shared_secret_versions = {
+  JWT_SECRET       = { secret = "payflow-jwt", version = "1" }
+  INTERNAL_API_KEY = { secret = "payflow-internal", version = "1" }
+  ADMIN_PASSWORD  = { secret = "payflow-admin", version = "1" }
+}

@@ -1,0 +1,3 @@
+rootProject.name = 'payflow-distributed-payment-system'
+include 'common', 'auth-service', 'account-service', 'transfer-service', 'ledger-service',
+        'notification-service', 'reconciliation-service', 'gateway-service'

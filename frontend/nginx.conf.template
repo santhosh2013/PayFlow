@@ -1,0 +1,28 @@
+server {
+    listen 8080;
+    server_tokens off;
+    root /usr/share/nginx/html;
+    index index.html;
+    client_max_body_size 64k;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header X-Frame-Options DENY always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+    location = /health { access_log off; return 200 'ok'; }
+    location /api/ {
+        proxy_pass ${GATEWAY_URL};
+        proxy_ssl_server_name on;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+        proxy_ssl_verify_depth 3;
+        proxy_ssl_name $proxy_host;
+        proxy_set_header Host $proxy_host;
+        proxy_set_header X-Internal-Key "";
+        # Browser requests are same-origin here; the private gateway is not the browser origin.
+        # Authentication is explicit bearer-only, never an ambient session cookie.
+        proxy_set_header Origin "";
+        proxy_read_timeout 25s;
+        proxy_connect_timeout 3s;
+    }
+    location / { try_files $uri $uri/ /index.html; }
+}

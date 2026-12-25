@@ -1,0 +1,158 @@
+name: Personal project CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/wrapper-validation@v4
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Verify Docker for real Testcontainers integration tests
+        run: docker info >/dev/null
+      - name: Unit tests, PostgreSQL/Kafka/Redis integration tests and executable JARs
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon checkstyleMain test integrationTest messagingTest bootJar
+      - name: Publish test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-reports
+          path: '**/build/reports/tests/'
+          if-no-files-found: warn
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  full-stack:
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      COMPOSE_PROJECT_NAME: payflow-ci-${{ github.run_id }}-${{ github.run_attempt }}
+      COMPOSE_PARALLEL_LIMIT: '2'
+      PAYFLOW_COMPOSE_ACCEPTANCE: 'true'
+      PAYFLOW_BASE_URL: http://localhost:8080
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+      - name: Verify the hosted Docker engine
+        run: |
+          docker info >/dev/null
+          docker compose version
+          printf 'PAYFLOW_DOCKER_PATH=%s\n' "$(command -v docker)" >> "$GITHUB_ENV"
+      - name: Create ephemeral local-only environment
+        run: |
+          sh scripts/init-local-env.sh
+          while IFS='=' read -r key value; do
+            case "$key" in
+              POSTGRES_PASSWORD|JWT_SECRET|INTERNAL_API_KEY|ADMIN_PASSWORD|DEMO_CUSTOMER_PASSWORD)
+                printf '::add-mask::%s\n' "$value"
+                ;;
+            esac
+          done < .env
+      - name: Install browser acceptance dependencies on the hosted runner
+        working-directory: e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Verify acceptance safety guards
+        run: node --test e2e/harness.test.mjs
+      - name: Build and start complete stack
+        id: stack
+        run: docker compose up --build --detach --wait --wait-timeout 600
+      - name: Verify frontend is responsive
+        run: curl --fail --silent --retry 12 --retry-delay 5 --retry-all-errors http://localhost:3000/ >/dev/null
+      - name: Seed synthetic demonstration accounts through public APIs
+        run: node scripts/seed-demo.mjs
+      - name: Run real HTTP acceptance tests
+        id: http
+        run: node --env-file=.env --test --test-concurrency=1 e2e/payflow.test.mjs
+      - name: Run real broker, consumer, Redis and saga recovery acceptance
+        id: distributed
+        run: node --env-file=.env --test --test-concurrency=1 e2e/compose.test.mjs
+      - name: Run customer and administrator browser acceptance
+        id: browser
+        working-directory: e2e
+        run: node --env-file=../.env node_modules/@playwright/test/cli.js test --config=playwright.config.mjs
+      - name: Record full-stack acceptance outcomes
+        if: always()
+        run: |
+          {
+            echo '## Full-stack acceptance'
+            echo '| Check | Result |'
+            echo '| --- | --- |'
+            printf '| Compose startup | %s |\n' '${{ steps.stack.outcome }}'
+            printf '| Public HTTP acceptance | %s |\n' '${{ steps.http.outcome }}'
+            printf '| Distributed recovery acceptance | %s |\n' '${{ steps.distributed.outcome }}'
+            printf '| Browser acceptance | %s |\n' '${{ steps.browser.outcome }}'
+            echo ''
+            echo 'Release verification requires all required jobs to succeed for this commit. Skipped or cancelled checks are not passes.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Display service status on failure (no environment dump)
+        if: failure()
+        run: docker compose ps --all
+      - name: Publish credential-safe browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-stack-browser-evidence
+          path: |
+            e2e/test-results/browser-summary.json
+            e2e/test-results/browser/**/failure-masked.png
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove ephemeral containers and volumes
+        if: always()
+        run: docker compose down --volumes --remove-orphans
+
+  terraform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.11.4'
+      - name: Validate templates without accessing a cloud account
+        working-directory: infra
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate

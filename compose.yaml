@@ -1,0 +1,200 @@
+name: payflow
+
+x-backend: &backend
+  restart: unless-stopped
+  init: true
+  stop_grace_period: 30s
+  networks: [payflow]
+  environment: &common-env
+    JWT_SECRET: ${JWT_SECRET:?Run the local environment initializer first}
+    INTERNAL_API_KEY: ${INTERNAL_API_KEY:?Run the local environment initializer first}
+    DB_USER: ${POSTGRES_USER:-payflow}
+    DB_PASSWORD: ${POSTGRES_PASSWORD:?Run the local environment initializer first}
+    JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=70
+  deploy:
+    resources:
+      limits:
+        memory: 768M
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-payflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run the local environment initializer first}
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./scripts/init-databases.sql:/docker-entrypoint-initdb.d/01-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [payflow]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [payflow]
+
+  kafka:
+    image: apache/kafka:3.9.1
+    restart: unless-stopped
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 25
+      start_period: 30s
+    networks: [payflow]
+
+  kafka-init:
+    image: apache/kafka:3.9.1
+    depends_on:
+      kafka: {condition: service_healthy}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic payflow.transfer.completed --partitions 3 --replication-factor 1
+    networks: [payflow]
+
+  auth-service:
+    <<: *backend
+    build: {context: ., dockerfile: auth-service/Dockerfile}
+    environment:
+      <<: *common-env
+      PORT: 8081
+      DB_URL: jdbc:postgresql://postgres:5432/payflow_auth
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?Administrator bootstrap email is required}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Administrator bootstrap password is required}
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  account-service:
+    <<: *backend
+    build: {context: ., dockerfile: account-service/Dockerfile}
+    environment:
+      <<: *common-env
+      PORT: 8082
+      DB_URL: jdbc:postgresql://postgres:5432/payflow_account
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  ledger-service:
+    <<: *backend
+    build: {context: ., dockerfile: ledger-service/Dockerfile}
+    environment:
+      <<: *common-env
+      PORT: 8084
+      DB_URL: jdbc:postgresql://postgres:5432/payflow_ledger
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  transfer-service:
+    <<: *backend
+    build: {context: ., dockerfile: transfer-service/Dockerfile}
+    environment:
+      <<: *common-env
+      PORT: 8083
+      DB_URL: jdbc:postgresql://postgres:5432/payflow_transfer
+      ACCOUNT_SERVICE_URL: http://account-service:8082
+      LEDGER_SERVICE_URL: http://ledger-service:8084
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      postgres: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
+      account-service: {condition: service_healthy}
+      ledger-service: {condition: service_healthy}
+
+  notification-service:
+    <<: *backend
+    build: {context: ., dockerfile: notification-service/Dockerfile}
+    environment:
+      <<: *common-env
+      PORT: 8085
+      DB_URL: jdbc:postgresql://postgres:5432/payflow_notification
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      postgres: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
+
+  reconciliation-service:
+    <<: *backend
+    build: {context: ., dockerfile: reconciliation-service/Dockerfile}
+    environment:
+      <<: *common-env
+      PORT: 8086
+      DB_URL: jdbc:postgresql://postgres:5432/payflow_reconciliation
+      TRANSFER_SERVICE_URL: http://transfer-service:8083
+      LEDGER_SERVICE_URL: http://ledger-service:8084
+    depends_on:
+      postgres: {condition: service_healthy}
+      transfer-service: {condition: service_healthy}
+      ledger-service: {condition: service_healthy}
+
+  gateway-service:
+    <<: *backend
+    build: {context: ., dockerfile: gateway-service/Dockerfile}
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      JWT_SECRET: ${JWT_SECRET:?Run the local environment initializer first}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:?Run the local environment initializer first}
+      PORT: 8080
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      AUTH_SERVICE_URL: http://auth-service:8081
+      ACCOUNT_SERVICE_URL: http://account-service:8082
+      TRANSFER_SERVICE_URL: http://transfer-service:8083
+      NOTIFICATION_SERVICE_URL: http://notification-service:8085
+      RECONCILIATION_SERVICE_URL: http://reconciliation-service:8086
+      CORS_ALLOWED_ORIGINS: http://localhost:3000
+      JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=70
+    depends_on:
+      redis: {condition: service_healthy}
+      auth-service: {condition: service_healthy}
+      account-service: {condition: service_healthy}
+      transfer-service: {condition: service_healthy}
+      notification-service: {condition: service_healthy}
+      reconciliation-service: {condition: service_healthy}
+
+  frontend:
+    build: {context: ., dockerfile: frontend/Dockerfile}
+    restart: unless-stopped
+    environment:
+      GATEWAY_URL: http://gateway-service:8080
+    ports: ["127.0.0.1:3000:8080"]
+    depends_on:
+      gateway-service: {condition: service_healthy}
+    networks: [payflow]
+
+networks:
+  payflow:
+volumes:
+  postgres-data:
+  redis-data:
+  kafka-data:

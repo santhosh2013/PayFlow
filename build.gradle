@@ -1,0 +1,87 @@
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '3.5.9' apply false
+    id 'io.spring.dependency-management' version '1.1.7' apply false
+}
+
+allprojects {
+    group = 'com.payflow'
+    version = '1.0.0-SNAPSHOT'
+    repositories { mavenCentral() }
+}
+
+subprojects {
+    apply plugin: 'java-library'
+    apply plugin: 'checkstyle'
+    apply plugin: 'io.spring.dependency-management'
+    java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+    checkstyle {
+        toolVersion = '10.21.2'
+        configFile = rootProject.file('config/checkstyle/checkstyle.xml')
+        sourceSets = [project.sourceSets.main]
+        maxWarnings = 0
+    }
+    dependencyManagement {
+        imports {
+            mavenBom 'org.springframework.boot:spring-boot-dependencies:3.5.9'
+            mavenBom 'org.testcontainers:testcontainers-bom:1.21.4'
+        }
+    }
+    dependencies {
+        testImplementation 'org.springframework.boot:spring-boot-starter-test'
+        testImplementation 'org.springframework.security:spring-security-test'
+        testImplementation 'org.testcontainers:postgresql'
+        testImplementation 'org.testcontainers:kafka'
+        testImplementation 'org.testcontainers:junit-jupiter'
+        testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    }
+    tasks.withType(JavaCompile).configureEach { options.compilerArgs += ['-parameters', '-Xlint:deprecation'] }
+    tasks.withType(Test).configureEach {
+        useJUnitPlatform()
+        jvmArgs '-XX:+EnableDynamicAgentLoading'
+        testLogging { events 'failed', 'skipped' }
+    }
+    test { exclude '**/*IT.class' }
+    tasks.register('integrationTest', Test) {
+        description = 'Real PostgreSQL/Kafka/Redis integration tests; Docker or explicit test infrastructure required.'
+        group = 'verification'
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath
+        include '**/*IT.class'
+        exclude '**/*MessagingIT.class'
+        shouldRunAfter test
+    }
+    tasks.register('messagingTest', Test) {
+        description = 'Docker-required Kafka/Redis integration tests; never silently skipped.'
+        group = 'verification'
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath
+        include '**/*MessagingIT.class'
+        shouldRunAfter integrationTest
+    }
+    tasks.named('check') { dependsOn integrationTest, messagingTest }
+    if (project.name != 'common') {
+        apply plugin: 'org.springframework.boot'
+        dependencies { implementation project(':common') }
+        tasks.named('bootJar') { archiveFileName = 'app.jar' }
+        tasks.named('jar') { enabled = false }
+    }
+}
+
+project(':common') {
+    dependencies {
+        api 'org.springframework.boot:spring-boot-starter-web'
+        api 'org.springframework.boot:spring-boot-starter-validation'
+        api 'org.springframework.boot:spring-boot-starter-data-jpa'
+        api 'org.springframework.boot:spring-boot-starter-oauth2-resource-server'
+        api 'org.springframework.boot:spring-boot-starter-actuator'
+        api 'org.springframework.boot:spring-boot-starter-data-redis'
+        api 'org.springframework.kafka:spring-kafka'
+        api 'org.flywaydb:flyway-database-postgresql'
+        api 'org.springdoc:springdoc-openapi-starter-webmvc-ui:2.8.14'
+        api 'io.micrometer:micrometer-registry-prometheus'
+        api 'io.micrometer:micrometer-tracing-bridge-otel'
+        api 'io.github.resilience4j:resilience4j-circuitbreaker:2.3.0'
+        runtimeOnly 'org.postgresql:postgresql'
+    }
+}

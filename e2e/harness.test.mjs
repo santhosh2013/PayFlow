@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { localOrigin, poll, request, uuid } from './acceptance-api.mjs';
+import { localOrigin, poll, request, transferState, uuid } from './acceptance-api.mjs';
 import { containerStartArgs, initialize, offsetsConsumed, parseCommittedOffsets, replayOffsets,
   sql } from './compose-harness.mjs';
 import SafeReporter from './safe-reporter.mjs';
@@ -111,4 +111,75 @@ test('replay acknowledgement targets only the partition containing the appended 
   assert.throws(() => replayOffsets(before, before));
   assert.throws(() => replayOffsets(before, new Map([[0, 3], [1, 0], [2, 5]])));
   assert.throws(() => replayOffsets(before, new Map([[0, 2], [1, 0], [2, 6]])));
+});
+
+test('post-restart status polling retries a 503 then requires actual CREDITED evidence', async t => {
+  const id = '12345678-1234-1234-1234-123456789abc';
+  const responses = [
+    new Response(JSON.stringify({ status: 503 }), { status: 503 }),
+    new Response(JSON.stringify({ id, status: 'CREDITED' }), { status: 200 }),
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, `http://localhost:8080/api/transfers/${id}`);
+    assert.equal(options.method, 'GET');
+    assert.equal(options.body, undefined);
+    assert.ok(responses.length > 0, 'Unexpected additional status request');
+    return responses.shift();
+  });
+  const warning = t.mock.method(console, 'warn', () => {});
+  t.mock.method(console, 'info', () => {});
+  const result = await transferState({}, id, 'CREDITED', { retryUnavailable: true, interval: 0 });
+  assert.equal(result.status, 'CREDITED');
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(warning.mock.callCount(), 1);
+});
+
+test('ordinary transfer polling still fails immediately on HTTP 503', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch',
+    async () => new Response('{}', { status: 503 }));
+  await assert.rejects(transferState({}, '12345678-1234-1234-1234-123456789abc', 'CREDITED'), /HTTP 503/);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('persistent restart unavailability expires rather than reporting a transfer state', async t => {
+  let clock = 0;
+  t.mock.method(Date, 'now', () => { clock += 10; return clock; });
+  t.mock.method(console, 'warn', () => {});
+  const fetch = t.mock.method(globalThis, 'fetch',
+    async () => new Response('{}', { status: 503 }));
+  await assert.rejects(transferState({}, '12345678-1234-1234-1234-123456789abc', 'CREDITED',
+    { retryUnavailable: true, timeout: 30, interval: 0 }), /Timed out waiting for transfer CREDITED/);
+  assert.ok(fetch.mock.callCount() > 0);
+});
+
+test('restart polling does not retry authorization, rate-limit or other server errors', async t => {
+  let status;
+  const fetch = t.mock.method(globalThis, 'fetch',
+    async () => new Response('{}', { status }));
+  for (status of [401, 403, 429, 500, 502, 504]) {
+    const before = fetch.mock.callCount();
+    await assert.rejects(transferState({}, '12345678-1234-1234-1234-123456789abc', 'CREDITED',
+      { retryUnavailable: true, interval: 0 }), new RegExp(`HTTP ${status}`));
+    assert.equal(fetch.mock.callCount(), before + 1);
+  }
+});
+
+test('restart retries still reject FAILED and premature COMPLETED transfer states', async t => {
+  let responses;
+  t.mock.method(globalThis, 'fetch', async () => {
+    assert.ok(responses.length > 0, 'Incorrect terminal state was retried');
+    return responses.shift();
+  });
+  t.mock.method(console, 'warn', () => {});
+  t.mock.method(console, 'info', () => {});
+  for (const [state, message] of [
+    ['FAILED', /Transfer must not fail/],
+    ['COMPLETED', /Transfer completed while ledger was unavailable/],
+  ]) {
+    responses = [new Response('{}', { status: 503 }),
+      new Response(JSON.stringify({ status: state }), { status: 200 })];
+    await assert.rejects(transferState({}, '12345678-1234-1234-1234-123456789abc', 'CREDITED',
+      { retryUnavailable: true, interval: 0 }), message);
+    assert.equal(responses.length, 0);
+  }
 });

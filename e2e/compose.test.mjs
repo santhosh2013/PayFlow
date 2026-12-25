@@ -178,7 +178,7 @@ test('ledger outage and transfer process restart recover CREDITED forward withou
     const priorAttempts = await attempts();
     await start('transfer-service'); // Ledger remains DOWN: recovery must resume the persisted state.
     await assertStopped('ledger-service');
-    await transferState(f, id, 'CREDITED');
+    await transferState(f, id, 'CREDITED', { retryUnavailable: true });
     await poll('retry resumed after process restart', async () => (await attempts()) > priorAttempts,
       { timeout: 180000 });
     await financialEvidence(f, id);

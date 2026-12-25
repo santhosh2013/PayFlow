@@ -96,12 +96,23 @@ export async function payment(f, amount = '7.25') {
   return transfer;
 }
 
-export async function transferState(f, id, expected) {
+export async function transferState(f, id, expected,
+  { retryUnavailable = false, timeout = 180000, interval = 1500 } = {}) {
+  let awaitingRoute = false;
   return poll(`transfer ${expected}`, async () => {
-    const transfer = success(await request(`/api/transfers/${uuid(id)}`, { token: f.token }));
+    const response = await request(`/api/transfers/${uuid(id)}`, { token: f.token });
+    // Container health can recover before the gateway's route to the restarted process.
+    if (retryUnavailable && response.status === 503) {
+      if (!awaitingRoute) console.warn('[recovery] Transfer route returned HTTP 503; waiting within the recovery deadline.');
+      awaitingRoute = true;
+      return false;
+    }
+    const transfer = success(response);
+    if (awaitingRoute) console.info('[recovery] Transfer route is available again; verifying persisted state.');
+    awaitingRoute = false;
     assert.notEqual(transfer.status, 'FAILED', 'Transfer must not fail during recoverable infrastructure outages');
     if (expected === 'CREDITED') assert.notEqual(transfer.status, 'COMPLETED',
       'Transfer completed while ledger was unavailable');
     return transfer.status === expected && transfer;
-  }, { timeout: 180000 });
+  }, { timeout, interval });
 }

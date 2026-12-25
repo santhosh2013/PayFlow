@@ -82,14 +82,24 @@ export async function stop(service) {
   await owned(service);
   stopped.add(service); // Restore even when a stop command times out after reaching Docker.
   await compose(['stop', '--timeout', '10', service], { timeout: 30000 });
+  await assertStopped(service);
+}
+
+export async function assertStopped(service) {
   const id = await owned(service);
   assert.equal(await run(['inspect', '--format', '{{.State.Status}}', id]), 'exited',
-    'Fault was not injected: service still running');
+    `${service} must remain stopped for this fault-injection phase`);
+}
+
+export function containerStartArgs(id) {
+  assert.match(id, /^[0-9a-f]{12,64}$/, 'Expected a validated container ID');
+  // Compose may start dependencies too, which would invalidate a deliberate Ledger outage.
+  return ['start', id];
 }
 
 export async function start(service) {
-  await owned(service);
-  await compose(['start', service], { timeout: 30000 });
+  const id = await owned(service);
+  await run(containerStartArgs(id), { timeout: 30000 });
   await healthy(service);
   stopped.delete(service);
 }
@@ -99,8 +109,8 @@ export async function restore() {
   // Start all first: one unhealthy dependency must not prevent restoring another service.
   for (const service of [...stopped]) {
     try {
-      await owned(service);
-      await compose(['start', service], { timeout: 30000 });
+      const id = await owned(service);
+      await run(containerStartArgs(id), { timeout: 30000 });
     } catch { failures.push(service); }
   }
   for (const service of [...stopped]) {
@@ -153,20 +163,57 @@ export async function endOffsets() {
   return offsets;
 }
 
-export async function consumedThrough(target) {
-  await poll('notification consumer committed replay offsets', async () => {
-    const output = await kafka('kafka-consumer-groups.sh', [
-      '--group', 'payflow-notifications', '--describe',
-    ]);
-    const committed = new Map();
-    for (const line of output.split('\n')) {
-      const columns = line.trim().split(/\s+/);
-      if (columns[0] === 'payflow-notifications' && columns[1] === topic && /^\d+$/.test(columns[3])) {
-        committed.set(Number(columns[2]), Number(columns[3]));
-      }
+export function parseCommittedOffsets(output) {
+  const committed = new Map();
+  for (const line of output.split('\n')) {
+    const columns = line.trim().split(/\s+/);
+    if (columns[0] === 'payflow-notifications' && columns[1] === topic
+        && /^\d+$/.test(columns[2]) && /^\d+$/.test(columns[3])) {
+      committed.set(Number(columns[2]), Number(columns[3]));
     }
-    return [...target].every(([partition, offset]) => (committed.get(partition) ?? -1) >= offset);
+  }
+  return committed;
+}
+
+export function offsetsConsumed(target, committed) {
+  assert.ok(target.size > 0, 'Expected at least one target partition');
+  return [...target].every(([partition, offset]) => {
+    assert.ok(Number.isSafeInteger(partition) && partition >= 0
+      && Number.isSafeInteger(offset) && offset >= 0, 'Invalid target offset');
+    // An empty partition has no record to acknowledge and may have no committed offset.
+    return offset === 0 || (committed.get(partition) ?? -1) >= offset;
   });
+}
+
+export function replayOffsets(before, after) {
+  assert.equal(after.size, before.size, 'Kafka partition set changed during replay');
+  const advanced = new Map();
+  for (const [partition, previous] of before) {
+    const current = after.get(partition);
+    assert.ok(Number.isSafeInteger(current) && current >= previous, 'Kafka end offset regressed or disappeared');
+    if (current > previous) {
+      assert.equal(current, previous + 1, 'Expected exactly one replay record');
+      advanced.set(partition, current);
+    }
+  }
+  assert.equal(advanced.size, 1, 'Replay must append exactly one record to one partition');
+  return advanced;
+}
+
+export async function consumedThrough(target) {
+  let committed = new Map();
+  try {
+    await poll('notification consumer committed replay offsets', async () => {
+      const output = await kafka('kafka-consumer-groups.sh', [
+        '--group', 'payflow-notifications', '--describe',
+      ]);
+      committed = parseCommittedOffsets(output);
+      return offsetsConsumed(target, committed);
+    });
+  } catch (cause) {
+    throw new Error(`Notification offset verification failed: target=${JSON.stringify([...target])}; `
+      + `committed=${JSON.stringify([...committed])}`, { cause });
+  }
 }
 
 export async function produce(key, payload) {

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { localOrigin, poll, request, uuid } from './acceptance-api.mjs';
-import { initialize, sql } from './compose-harness.mjs';
+import { containerStartArgs, initialize, offsetsConsumed, parseCommittedOffsets, replayOffsets,
+  sql } from './compose-harness.mjs';
 import SafeReporter from './safe-reporter.mjs';
 
 test('acceptance origins reject remote hosts, credentials and path overrides', () => {
@@ -69,4 +70,45 @@ test('safe browser reporter excludes raw errors, requests and credentials', t =>
     title: 'reporter fixture', status: 'failed', durationMs: 1, retry: 0, failed: true,
   }]);
   assert.equal(JSON.stringify(reporter.results).includes(marker), false);
+});
+
+test('fault recovery starts only the validated container, without Compose dependencies', () => {
+  const id = 'a'.repeat(64);
+  assert.deepEqual(containerStartArgs(id), ['start', id]);
+  assert.throws(() => containerStartArgs('transfer-service'));
+  assert.throws(() => containerStartArgs(`${id} ledger-service`));
+});
+
+test('empty Kafka partitions need no commit, but every nonempty target must be consumed', () => {
+  const target = new Map([[0, 2], [1, 0], [2, 4]]);
+  assert.equal(offsetsConsumed(target, new Map([[0, 2], [2, 4]])), true);
+  assert.equal(offsetsConsumed(target, new Map([[0, 2], [2, 3]])), false);
+  assert.equal(offsetsConsumed(target, new Map([[0, 2]])), false);
+  assert.equal(offsetsConsumed(new Map([[0, 0]]), new Map()), true);
+  assert.throws(() => offsetsConsumed(new Map(), new Map()));
+  assert.throws(() => offsetsConsumed(new Map([[0, -1]]), new Map()));
+});
+
+test('Kafka group output parses commits and keeps missing offsets distinct from zero', () => {
+  const output = `
+GROUP TOPIC PARTITION CURRENT-OFFSET LOG-END-OFFSET LAG CONSUMER-ID HOST CLIENT-ID
+payflow-notifications payflow.transfer.completed 0 2 2 0 consumer host client
+payflow-notifications payflow.transfer.completed 1 - 0 - consumer host client
+payflow-notifications payflow.transfer.completed 2 4 4 0 consumer host client
+payflow-notifications payflow.transfer.completed-retry-1000 0 9 9 0 consumer host client
+another-group payflow.transfer.completed 0 99 99 0 consumer host client
+`;
+  assert.deepEqual(parseCommittedOffsets(output), new Map([[0, 2], [2, 4]]));
+});
+
+test('replay acknowledgement targets only the partition containing the appended record', () => {
+  const before = new Map([[0, 2], [1, 0], [2, 4]]);
+  const after = new Map([[0, 2], [1, 0], [2, 5]]);
+  const target = replayOffsets(before, after);
+  assert.deepEqual(target, new Map([[2, 5]]));
+  assert.equal(offsetsConsumed(target, new Map([[2, 4]])), false);
+  assert.equal(offsetsConsumed(target, new Map([[2, 5]])), true);
+  assert.throws(() => replayOffsets(before, before));
+  assert.throws(() => replayOffsets(before, new Map([[0, 3], [1, 0], [2, 5]])));
+  assert.throws(() => replayOffsets(before, new Map([[0, 2], [1, 0], [2, 6]])));
 });

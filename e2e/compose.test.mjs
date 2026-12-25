@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fixture, payment, poll, request, success, transferState, uuid } from './acceptance-api.mjs';
-import { consumedThrough, endOffsets, healthy, initialize, kafka, produce, resetRates,
+import { assertStopped, consumedThrough, endOffsets, healthy, initialize, kafka, produce, replayOffsets, resetRates,
   restore, sql, start, stop, topic, withStopped } from './compose-harness.mjs';
 
 // Run this file ALONE, after payflow.test.mjs and before Playwright. No parallel fault injection.
@@ -130,9 +130,7 @@ test('replaying the exact persisted Kafka completion event is consumed without a
   const beforeOffsets = await endOffsets();
   // JSONB is the actual payload serialized by TransferWorkers; preserve it, including eventId.
   await produce(uuid(event.event_key), event.wire_payload);
-  const target = await endOffsets();
-  assert.ok([...target].some(([partition, offset]) => offset > beforeOffsets.get(partition)),
-    'Replay must actually append a Kafka record');
+  const target = replayOffsets(beforeOffsets, await endOffsets());
   // Merely waiting or checking count==1 could pass before consumption. Prove the committed offset.
   await consumedThrough(target);
   assert.deepEqual(await notificationRows(id), original, 'Replay changed durable notification identity or delivery');
@@ -179,6 +177,7 @@ test('ledger outage and transfer process restart recover CREDITED forward withou
     await stop('transfer-service');
     const priorAttempts = await attempts();
     await start('transfer-service'); // Ledger remains DOWN: recovery must resume the persisted state.
+    await assertStopped('ledger-service');
     await transferState(f, id, 'CREDITED');
     await poll('retry resumed after process restart', async () => (await attempts()) > priorAttempts,
       { timeout: 180000 });

@@ -8,12 +8,14 @@ The workflow executes these suites sequentially:
 
 | Suite | Coverage |
 | --- | --- |
-| `harness.test.mjs` | Seven dependency-free checks for CI opt-in, project isolation, destination/SQL guards, bounded polling and safe reporting |
+| `harness.test.mjs` | Eleven dependency-free checks for CI opt-in, project isolation, destination/SQL guards, bounded polling, safe reporting, single-container restart and Kafka offset handling |
 | `payflow.test.mjs` | Six public HTTP scenarios against the gateway |
 | `compose.test.mjs` | Seven real infrastructure scenarios: balanced ledger plus notification; consumer outage recovery; Kafka replay deduplication; broker outage/outbox recovery; ledger outage and transfer-process restart; Redis limits/expiry/outage recovery; retry topics and DLT persistence |
 | `browser.spec.mjs` | Two Chromium scenarios covering customer payments/history and administrator monitoring/reconciliation through the container frontend |
 
 `compose.test.mjs` deliberately stops services and clears disposable Redis rate buckets. It requires `CI=true`, `PAYFLOW_COMPOSE_ACCEPTANCE=true`, a `payflow-ci-<numeric-run-id>-<numeric-attempt>` project, Linux, and an absolute `PAYFLOW_DOCKER_PATH`. It validates container labels and the repository's Compose paths before fault injection, restores services, and performs financial SQL inspection in read-only transactions. Never opt an ordinary development or production stack into these tests.
+
+Fault recovery starts the exact validated container ID rather than allowing Compose to start its dependencies. The ledger-recovery scenario explicitly confirms that Ledger remains stopped after Transfer restarts. Kafka replay waits only for the partition advanced by the replay; empty partitions need no committed offset. Nonempty partitions still require acknowledgement, and failure diagnostics include expected/observed offsets without payloads or credentials.
 
 The hosted runner generates `.env`, runs `npm ci` in this directory, installs Chromium, and starts the complete Compose stack. It then uses:
 
@@ -25,7 +27,7 @@ node --env-file=.env --test --test-concurrency=1 e2e/compose.test.mjs
 node --env-file=../.env node_modules/@playwright/test/cli.js test --config=playwright.config.mjs
 ```
 
-Only `browser-summary.json` and explicitly masked failure screenshots are uploaded. Raw Playwright diagnostics, DOM error-context files, traces, storage state and HTML reports are not uploaded. Browser tests use fresh synthetic fixtures, not actual customer credentials. A green run requires all checks to pass; these suites have not been executed against containers as part of the local delivery.
+Only `browser-summary.json` and explicitly masked failure screenshots are uploaded. Raw Playwright diagnostics, DOM error-context files, traces, storage state and HTML reports are not uploaded. Browser tests use fresh synthetic fixtures, not actual customer credentials. A green run requires all checks to pass. The first supplied hosted run passed five distributed scenarios and failed the replay-offset and ledger-restart checks; the corrected suite and browser stage require a new hosted run.
 
 ## Existing HTTP suite
 
